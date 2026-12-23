@@ -1,0 +1,7 @@
+target
+*.md
+Dockerfile
+.dockerignore
+mvnw
+mvnw.cmd
+.mvn

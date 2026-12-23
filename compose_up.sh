@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# Generates docker-compose.workers.yml with worker1..workerN (one named volume each), then builds
+# and starts the whole Docker Compose stack.
+#
+#   ./compose_up.sh       # N = WORKER_COUNT from .env (default 4)
+#   ./compose_up.sh 6     # N = 6, also saved as WORKER_COUNT in .env
+#
+# Compose has no loops, so the workers are written out here. Afterwards plain `docker compose ...`
+# commands see them too, because .env sets COMPOSE_FILE to both files.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+
+WORKERS_FILE=docker-compose.workers.yml
+
+log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+ok() { printf '\033[1;32m  ✓\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m  !\033[0m %s\n' "$*"; }
+die() { printf '\033[1;31m  ✗\033[0m %s\n' "$*" >&2; exit 1; }
+
+command -v docker >/dev/null 2>&1 || die "docker is required"
+docker compose version >/dev/null 2>&1 || die "the docker compose plugin is required"
+
+# Reads KEY from .env (empty if missing).
+env_value() { sed -n "s/^$1=//p" .env | tail -1; }
+
+# Sets KEY=VALUE in .env, replacing an existing line or appending one.
+set_env() {
+  if grep -q "^$1=" .env; then
+    sed -i.bak "s|^$1=.*|$1=$2|" .env && rm -f .env.bak
+  else
+    printf '%s=%s\n' "$1" "$2" >>.env
+  fi
+}
+
+# First run: create .env from the template with random secrets.
+if [[ ! -f .env ]]; then
+  log "Creating .env from .env.example"
+  cp .env.example .env
+  command -v openssl >/dev/null 2>&1 || die "openssl is required to generate secrets (or create .env yourself)"
+  set_env INTERNAL_TOKEN "$(openssl rand -hex 32)"
+  set_env POSTGRES_PASSWORD "$(openssl rand -hex 16)"
+  ok "generated INTERNAL_TOKEN and POSTGRES_PASSWORD"
+  warn "ADMIN_PASSWORD is '$(env_value ADMIN_PASSWORD)'; change it in .env before the first start if you like"
+fi
+for secret in INTERNAL_TOKEN POSTGRES_PASSWORD ADMIN_PASSWORD; do
+  [[ -n "$(env_value "$secret")" ]] || die "$secret is empty in .env"
+done
+
+count="${1:-$(env_value WORKER_COUNT)}"
+count="${count:-4}"
+[[ "$count" =~ ^[0-9]+$ ]] || die "worker count must be a number, got '$count'"
+# Every chunk needs copies on 2 different workers.
+((count >= 2 && count <= 50)) || die "worker count must be between 2 and 50, got $count"
+# Cluster health from the Coordinator (not published to the host, so ask from inside its container).
+coordinator_status() {
+  docker exec cloudstore-coordinator sh -c \
+    'wget -qO- --header "X-Internal-Token: $INTERNAL_TOKEN" http://127.0.0.1:8081/coord/admin/status' 2>/dev/null
+}
+under_replicated() { coordinator_status | sed -n 's/.*"under_replicated_chunks":\([0-9]*\).*/\1/p'; }
+is_dead() { coordinator_status | grep -q "\"id\":\"$1\",\"address\":\"[^\"]*\",\"status\":\"DEAD\""; }
+# Tells the Coordinator to forget a drained worker, so the Cluster page does not show it as DEAD.
+decommission() {
+  docker exec cloudstore-coordinator sh -c \
+    "wget -qO- --post-data '' --header \"X-Internal-Token: \$INTERNAL_TOKEN\" http://127.0.0.1:8081/coord/admin/workers/$1/decommission" \
+    >/dev/null 2>&1
+}
+
+# wait_for SECONDS CHECK... — polls CHECK every 2 s until it succeeds or time runs out.
+wait_for() {
+  local seconds="$1"
+  shift
+  for ((t = 0; t < seconds; t += 2)); do
+    "$@" && return 0
+    sleep 2
+  done
+  return 1
+}
+healthy() { [[ "$(under_replicated)" == 0 ]]; }
+
+# Scaling down: with 2 copies per chunk, removing two workers at once can delete both copies of a
+# chunk. So workers are drained one at a time: stop it, wait until the Coordinator marks it DEAD
+# and has re-copied every chunk it held, and only then stop the next.
+highest=$(docker ps -a --format '{{.Names}}' | sed -n 's/^worker\([0-9][0-9]*\)$/\1/p' | sort -n | tail -1)
+if [[ -n "$highest" ]] && ((highest > count)); then
+  log "Scaling down from $highest to $count workers, one at a time"
+  coordinator_status >/dev/null || die "the stack is not running, so data cannot be moved off the removed workers.
+    Start it with the current size first: ./compose_up.sh $highest"
+  wait_for 120 healthy \
+    || die "$(under_replicated) chunks already lack 2 healthy copies; wait for repair (or start stopped workers) and retry"
+  for ((i = highest; i > count; i--)); do
+    docker stop "worker$i" >/dev/null 2>&1 || true
+    wait_for 120 is_dead "worker$i" || die "the Coordinator did not mark worker$i DEAD"
+    if ! wait_for 900 healthy; then
+      die "worker$i is stopped but $(under_replicated) chunks still lack 2 copies; not removing more.
+    Restore it with: ./compose_up.sh $highest"
+    fi
+    decommission "worker$i" || warn "worker$i is drained but the Coordinator still lists it"
+    ok "worker$i drained: its chunks have 2 copies on the remaining workers"
+  done
+  warn "volumes of removed workers are kept; delete them with: docker volume rm mini-cloud-store_worker{$((count + 1))..$highest}-data"
+fi
+
+set_env WORKER_COUNT "$count"
+set_env COMPOSE_FILE "docker-compose.yml:$WORKERS_FILE"
+
+log "Generating $WORKERS_FILE with $count workers"
+{
+  cat <<'EOF'
+# GENERATED by compose_up.sh from WORKER_COUNT in .env. Do not edit; run ./compose_up.sh [N] instead.
+#
+# Storage nodes worker1..workerN. Each has its own named volume so chunks survive restarts, and its
+# container name is its worker ID, so the spec's failure test works as written: docker stop worker2
+
+x-worker: &worker
+  build: ./worker-node
+  image: mini-cloud-store/worker
+  restart: unless-stopped
+  depends_on:
+    coordinator:
+      condition: service_healthy
+  networks: [cloudstore]
+  healthcheck:
+    test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9000/health"]
+    interval: 10s
+    timeout: 3s
+    retries: 3
+
+x-worker-env: &worker-env
+  PORT: "9000"
+  WORKER_DATA_DIR: /data
+  COORDINATOR_URL: http://coordinator:8081
+  INTERNAL_TOKEN: ${INTERNAL_TOKEN:?set INTERNAL_TOKEN in .env}
+  HEARTBEAT_INTERVAL_MS: ${HEARTBEAT_INTERVAL_MS:-3000}
+  WORKER_CAPACITY_BYTES: ${WORKER_CAPACITY_BYTES:-0}
+
+services:
+EOF
+  for ((i = 1; i <= count; i++)); do
+    cat <<EOF
+  worker$i:
+    <<: *worker
+    container_name: worker$i
+    environment:
+      <<: *worker-env
+      WORKER_ID: worker$i
+      WORKER_ADDRESS: http://worker$i:9000
+    volumes: [worker$i-data:/data]
+
+EOF
+  done
+  echo "volumes:"
+  for ((i = 1; i <= count; i++)); do echo "  worker$i-data:"; done
+} >"$WORKERS_FILE"
+ok "worker1 … worker$count"
+
+files=(-f docker-compose.yml -f "$WORKERS_FILE")
+docker compose "${files[@]}" config -q || die "the generated Compose configuration is invalid"
+
+log "Building images and starting the stack"
+# --remove-orphans stops workers beyond N if the count went down; their volumes are kept.
+docker compose "${files[@]}" up -d --build --remove-orphans
+
+running=$(docker compose "${files[@]}" ps --status running --services | grep -c '^worker' || true)
+ok "$running of $count workers running"
+printf '\n\033[1;32mEverything is up.\033[0m\n\n'
+cat <<EOF
+  UI and API     http://localhost:$(env_value HTTP_PORT)
+  Admin login    $(env_value ADMIN_USERNAME) / (ADMIN_PASSWORD in .env)
+  Workers        worker1 … worker$count (volumes worker1-data … worker$count-data)
+  Status         docker compose ps
+  Failure demo   docker stop worker2   then   docker start worker2
+  Stop           docker compose down        (add -v to delete all data)
+EOF

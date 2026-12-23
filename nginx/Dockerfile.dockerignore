@@ -1,0 +1,6 @@
+# Only what nginx/Dockerfile needs from the repository root.
+**
+!client/**
+client/node_modules
+client/dist
+!nginx/nginx.conf

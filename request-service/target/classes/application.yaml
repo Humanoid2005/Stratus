@@ -1,0 +1,22 @@
+server:
+  port: ${SERVER_PORT:8080}
+
+spring:
+  application:
+    name: request-service
+  jackson:
+    property-naming-strategy: SNAKE_CASE
+  codec:
+    max-in-memory-size: 16MB
+  webflux:
+    multipart:
+      max-in-memory-size: 256KB
+      max-disk-usage-per-part: -1
+
+request-service:
+  coordinator-url: ${COORDINATOR_URL:http://localhost:8081}
+  internal-token: ${INTERNAL_TOKEN:change-me}
+  # Mark the session cookie Secure even when no proxy reports HTTPS (set true when served over HTTPS).
+  secure-cookies: ${SECURE_COOKIES:false}
+  rate-limit:
+    requests-per-minute: ${AUTH_RATE_LIMIT_PER_MINUTE:10}

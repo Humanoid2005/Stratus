@@ -1,0 +1,105 @@
+# Mini Distributed Cloud Store: the whole system on one Docker network.
+#
+#   ./compose_up.sh [N]     # generates docker-compose.workers.yml (worker1..N), builds and starts
+#   open http://localhost:${HTTP_PORT}     (default 8080)
+#
+# This file holds the fixed services; the storage nodes are in docker-compose.workers.yml, which
+# compose_up.sh generates from WORKER_COUNT. .env sets COMPOSE_FILE to both files, so plain
+# `docker compose ps/logs/down` include the workers.
+#
+# Only nginx is published to the host. Everything else talks over the "cloudstore" network by
+# service name (postgres, coordinator, workerN, request-service). Settings come from .env.
+# Failure demo from the spec:  docker stop worker2   then   docker start worker2
+
+name: mini-cloud-store
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: cloudstore-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-cloudstore}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-cloudstore}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks: [cloudstore]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  coordinator:
+    build: ./coordinator
+    image: mini-cloud-store/coordinator
+    container_name: cloudstore-coordinator
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PORT: "8081"
+      DB_URL: postgres://${POSTGRES_USER:-cloudstore}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-cloudstore}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?set INTERNAL_TOKEN in .env}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env}
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-}
+      HEARTBEAT_TIMEOUT_MS: ${HEARTBEAT_TIMEOUT_MS:-10000}
+      FAILURE_CHECK_MS: ${FAILURE_CHECK_MS:-3000}
+      REPAIR_INTERVAL_MS: ${REPAIR_INTERVAL_MS:-10000}
+      SCRUB_INTERVAL_MS: ${SCRUB_INTERVAL_MS:-5000}
+      CLEANUP_INTERVAL_MS: ${CLEANUP_INTERVAL_MS:-60000}
+      PENDING_TIMEOUT_MS: ${PENDING_TIMEOUT_MS:-1800000}
+      SESSION_TTL_MS: ${SESSION_TTL_MS:-86400000}
+    networks: [cloudstore]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8081/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  request-service:
+    build: ./request-service
+    image: mini-cloud-store/request-service
+    container_name: cloudstore-request-service
+    restart: unless-stopped
+    depends_on:
+      coordinator:
+        condition: service_healthy
+    environment:
+      SERVER_PORT: "8080"
+      COORDINATOR_URL: http://coordinator:8081
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?set INTERNAL_TOKEN in .env}
+      AUTH_RATE_LIMIT_PER_MINUTE: ${AUTH_RATE_LIMIT_PER_MINUTE:-10}
+      SECURE_COOKIES: ${SECURE_COOKIES:-false}
+    networks: [cloudstore]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 20s
+
+  # Public entry point: serves the built client and proxies /api to the Request Service.
+  nginx:
+    build:
+      context: .
+      dockerfile: nginx/Dockerfile
+    image: mini-cloud-store/nginx
+    container_name: cloudstore-nginx
+    restart: unless-stopped
+    depends_on:
+      request-service:
+        condition: service_healthy
+    ports:
+      - "${HTTP_PORT:-8080}:80"
+    networks: [cloudstore]
+
+networks:
+  cloudstore:
+    name: cloudstore
+
+volumes:
+  postgres-data:
